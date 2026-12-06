@@ -31,16 +31,27 @@ Add a local stdio server to your MCP client. This is the JSON format many client
 | Tool | Use |
 | --- | --- |
 | `slopes_list_activities` | Browse your Logbook by date or resort. |
-| `slopes_get_activity` | Read a ski day's stats, notes, and run and lift segments. Segment details include names where available, altitude range, and minimum, average, and top speeds. |
-| `slopes_get_activity_profile` | Read timestamped Replay altitude and speed samples for a full recording or a single `segmentIndex`. Coordinates are optional. |
-| `slopes_summarize_activities` | Total ski days, runs, distance, and vertical across a date range. |
+| `slopes_get_activity` | Read ski-day stats, time breakdowns, best runs, notes, conditions, Rode With tags, and named run and lift segments. Set `includeCoordinates` for peak-speed locations and segment bounds. |
+| `slopes_get_activity_profile` | Read timestamped Replay GPS, raw GPS, experimental GPS, or synced heart rate for a day or a `segmentIndex`. GPS samples include heading and accuracy. Coordinates are optional. |
+| `slopes_get_activity_photo` | Read an attached activity image when a supported photo is synced. |
+| `slopes_summarize_activities` | Calculate personal bests, time breakdowns, ski days, runs, distance, vertical, and resort visits across a date range or over your lifetime. |
+| `slopes_get_account` | Read your profile, pass tier, resort preferences, and integration settings. |
+| `slopes_list_friends`, `slopes_get_friend_stats` | Read the friend roster, resort visits, activity and trip comparisons, and month, season, or calendar-year leaderboards. |
+| `slopes_list_trips`, `slopes_get_trip` | Read synced trips, destinations, participants, and linked recordings. |
+| `slopes_get_library` | List synced Guide places, routes, areas, or collections. Read an individual item's metadata and geometry by ID. |
+| `slopes_search_resorts`, `slopes_get_resort` | Search or browse resorts, trail maps, lifts and gates, live status, weather, surface conditions, and snowpack. |
+| `slopes_list_inbox`, `slopes_get_event` | Read notifications, synced events, and available event details and standings. |
 
 Dates use the recording's time zone offset when available and UTC otherwise. Distances and elevations are in meters, speeds in meters per second, and durations in seconds. The first list or summary downloads each synced recording's details. Later calls fetch changes and reuse recording details in memory.
 
-Segment names with `nameSource: slopes_track_id` come from the ID in the recording. Names with `nameSource: gps_trail_match` are estimates based on the synced Replay GPS track and the resort's mapped trails. A segment can cover several trails, and close or unmapped trails can leave its name empty. Replay profiles sample evenly across the requested segment or recording and include the total number of source samples.
+Segment names with `nameSource: slopes_track_id` come from the ID in the recording. Names with `nameSource: gps_trail_match` are estimates based on the synced Replay GPS track and the resort's mapped trails. A segment can cover several trails, and close or unmapped trails can leave its name empty. `outsideRecordedSegmentsSeconds` includes gaps between segments. It is calculated from the recording's time range and segment timestamps.
 
-This integration follows the Android 2026.18 client endpoints. Slopes can change these endpoints. The login command supports Slopes email and password accounts. Recordings must be synced to the same account with Slopes Cloud Backup. [Slopes account documentation](https://slopes.helpscoutdocs.com/article/224-how-do-i-create-a-slopes-account-android)
+GPS and heart-rate profiles sample evenly across the selection by default. Set `offset` to `0` and follow `nextOffset` for full-resolution pages. Set `source` to `raw`, `experimental`, or `heartRate` to select another synced file. A file's availability depends on what Slopes synced to the account. Phone-local health data may be visible in the app without a synced heart-rate file.
+
+For northern season leaderboards, pass the starting calendar year. For example, `year: 2026` and `hemisphere: "north"` select the 2026–27 season. Live resort status uses the resort map's generation to match status entries to lift and trail names. Weather, live status, and snowpack coverage vary by resort.
+
+This integration uses Slopes' own read endpoints and synced activity files. Slopes can change these endpoints. The login command supports Slopes email and password accounts. Recordings must be synced to the same account with Slopes Cloud Backup. [Slopes account documentation](https://slopes.helpscoutdocs.com/article/224-how-do-i-create-a-slopes-account-android)
 
 ## Tests
 
-Run `npm test` to exercise sign-in handling, Logbook sync, trail matching, and the MCP tools with simulated Slopes responses.
+Run `npm test` to exercise sign-in handling, Logbook sync, trail matching, profile pagination, leaderboards, and resort status with simulated Slopes responses.

@@ -2,19 +2,36 @@ export function parseReplayLog(text) {
   const samples = [];
   for (const line of text.split(/\r?\n/)) {
     const columns = line.split(',');
-    if (columns.length < 8 || columns.slice(0, 8).some((value) => !value.trim())) continue;
-    const [seconds, latitude, longitude, altitude, , speed, verticalAccuracy, horizontalAccuracy] = columns.slice(0, 8).map(Number);
+    if (columns.length < 8 || columns.slice(0, 4).some((value) => !value.trim())) continue;
+    const [seconds, latitude, longitude, altitude, heading, speed, verticalAccuracy, horizontalAccuracy] =
+      columns.slice(0, 8).map((value) => value.trim() ? Number(value) : NaN);
     const time = Math.round(seconds * 1000);
     if (!Number.isFinite(time) || Math.abs(time) > 8.64e15 || !Number.isFinite(altitude)
         || !(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) continue;
     samples.push({
       time, latitude, longitude, altitude,
+      heading: Number.isFinite(heading) && heading >= 0 && heading <= 360 ? heading : null,
       speed: Number.isFinite(speed) && speed >= 0 ? speed : null,
       horizontalAccuracy: Number.isFinite(horizontalAccuracy) && horizontalAccuracy >= 0 ? horizontalAccuracy : null,
       verticalAccuracy: Number.isFinite(verticalAccuracy) && verticalAccuracy >= 0 ? verticalAccuracy : null,
     });
   }
   if (!samples.length) throw new Error('Slopes Replay has no readable GPS samples.');
+  return samples.sort((first, second) => first.time - second.time);
+}
+
+export function parseHeartRateLog(text) {
+  const samples = [];
+  for (const line of text.split(/\r?\n/)) {
+    const [timestamp, bpm] = line.split(',');
+    if (!timestamp?.trim() || !bpm?.trim()) continue;
+    const time = Math.round(Number(timestamp) * 1000);
+    const heartRateBpm = Number(bpm);
+    if (Number.isFinite(time) && Math.abs(time) <= 8.64e15 && Number.isFinite(heartRateBpm) && heartRateBpm > 0) {
+      samples.push({ time, heartRateBpm });
+    }
+  }
+  if (!samples.length) throw new Error('Slopes returned no readable heart-rate samples.');
   return samples.sort((first, second) => first.time - second.time);
 }
 
