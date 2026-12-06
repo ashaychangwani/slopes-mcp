@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { activityId, SlopesClient } from './api.mjs';
+import { downsample, indexTrails, matchRun, parseReplayLog, segmentSamples } from './replay.mjs';
 import { readSession } from './session.mjs';
 
 const dateRange = {
@@ -54,6 +55,64 @@ function totals(recordings, field) {
   return values.length ? values.reduce((sum, value) => sum + value, 0) : null;
 }
 
+async function getSegmentNames(client, recording, segments, signal) {
+  const skiResorts = new Set(recording.resort_ids ?? []);
+  skiResorts.delete('00000000-0000-0000-0000-000000000000');
+  skiResorts.delete('00000000-0000-0000-0000-000000000001');
+  const hasRuns = segments.some(({ type }) => type.toLowerCase() === 'run');
+  const mapRequests = [...skiResorts].map((id) => client.getResortMap(id));
+  const [maps, replay] = await Promise.all([
+    Promise.allSettled(mapRequests),
+    hasRuns && mapRequests.length && recording.asset_cleanlog_url
+      ? client.getReplayLog(recording, signal).then(parseReplayLog).catch(() => null)
+      : null,
+  ]);
+  const available = maps.flatMap((outcome) => outcome.status === 'fulfilled' ? [outcome.value] : []);
+  return {
+    lifts: new Map(available.flatMap(({ lifts }) => lifts.filter(({ name }) => name).map(({ id, name }) => [id, name]))),
+    trails: available.flatMap(indexTrails),
+    trailMapAvailable: available.some(({ trailMapAvailable }) => trailMapAvailable),
+    replay,
+  };
+}
+
+function segmentDetail(action, index, { lifts, trails, replay }) {
+  const type = action.type.toLowerCase();
+  const trackIds = Array.isArray(action.track_ids) ? action.track_ids : action.track_ids?.split(',') ?? [];
+  const liftNames = type === 'lift' ? trackIds.map((id) => lifts.get(id.trim())).filter(Boolean) : [];
+  const recordedTrails = type === 'run' ? trails.filter(({ id }) => id && trackIds.includes(id)) : [];
+  const inferredTrails = type === 'run' && !recordedTrails.length && replay
+    ? matchRun(segmentSamples(replay, action), trails)
+    : [];
+  const trailMatches = recordedTrails.length
+    ? recordedTrails.map(({ id, name, difficulty }) => ({ id, name, difficulty, sampleCoverage: null }))
+    : inferredTrails;
+  const names = [...new Set([...liftNames, ...trailMatches.map(({ name }) => name)])];
+  return {
+    segmentIndex: index,
+    type: action.type,
+    number: action.number_of_type ?? null,
+    name: names.length ? names.join(' → ') : null,
+    nameSource: liftNames.length || recordedTrails.length ? 'slopes_track_id' : inferredTrails.length ? 'gps_trail_match' : null,
+    trailMatches,
+    startedAt: action.start ?? null,
+    endedAt: action.end ?? null,
+    timeOfDay: action.time_of_day ?? null,
+    durationSeconds: action.duration ?? null,
+    distanceMeters: action.distance ?? null,
+    verticalMeters: action.vertical ?? null,
+    ascentMeters: action.ascent ?? null,
+    descentMeters: action.descent ?? null,
+    minimumAltitudeMeters: action.min_altitude ?? null,
+    maximumAltitudeMeters: action.max_altitude ?? null,
+    minimumSpeedMetersPerSecond: action.min_speed ?? null,
+    averageSpeedMetersPerSecond: action.average_speed ?? null,
+    topSpeedMetersPerSecond: action.top_speed ?? null,
+    topSpeedAltitudeMeters: action.top_speed_location?.altitude ?? null,
+    calories: action.calories ?? null,
+  };
+}
+
 serveStdio(() => {
   const server = new McpServer({ name: 'slopes', version: '0.1.0' });
   let savedAuthorization;
@@ -87,7 +146,7 @@ serveStdio(() => {
   });
 
   server.registerTool('slopes_get_activity', {
-    description: 'Get Slopes stats, notes, and run and lift segments for an activity ID returned by the Logbook list.',
+    description: 'Get ski-day stats and detailed run and lift segments, including names where available, GPS-matched trail names, minimum and maximum altitude, and average and top speed.',
     inputSchema: z.object({
       id: activityId,
       segmentLimit: z.number().int().min(1).max(100).default(30),
@@ -95,26 +154,56 @@ serveStdio(() => {
     }),
     annotations: readOnly,
   }, async ({ id, segmentLimit, segmentOffset }, context) => {
-    const recording = await (await getClient()).getActivity(id, context.signal);
+    const slopes = await getClient();
+    const recording = await slopes.getActivity(id, context.signal);
     const actions = recording.actions ?? [];
     const nextOffset = segmentOffset + segmentLimit;
+    const page = actions.slice(segmentOffset, nextOffset);
+    const names = await getSegmentNames(slopes, recording, page, context.signal);
     return result({
       ...stats(recording),
       peakAltitudeMeters: recording.peak_altitude ?? null,
+      altitudeOffsetMeters: recording.altitude_offset ?? null,
       ascentMeters: recording.ascent ?? null,
       descentMeters: recording.descent ?? null,
       notes: recording.notes ?? null,
+      conditions: recording.conditions ?? [],
+      replayAvailable: Boolean(recording.asset_cleanlog_url),
+      trailMapAvailable: names.trailMapAvailable,
+      replayUsedForTrailMatching: Boolean(names.replay),
       segmentCount: actions.length,
       nextSegmentOffset: nextOffset < actions.length ? nextOffset : null,
-      segments: actions.slice(segmentOffset, nextOffset).map((action) => ({
-        type: action.type,
-        number: action.number_of_type ?? null,
-        startedAt: action.start ?? null,
-        endedAt: action.end ?? null,
-        durationSeconds: action.duration ?? null,
-        distanceMeters: action.distance ?? null,
-        verticalMeters: action.vertical ?? null,
-        topSpeedMetersPerSecond: action.top_speed ?? null,
+      segments: page.map((action, index) => segmentDetail(action, segmentOffset + index, names)),
+    });
+  });
+
+  server.registerTool('slopes_get_activity_profile', {
+    description: 'Read timestamped altitude and speed samples from the Slopes Replay track for the full ski day or a single segment. Coordinates are optional.',
+    inputSchema: z.object({
+      id: activityId,
+      segmentIndex: z.number().int().min(0).optional().describe('Segment index from slopes_get_activity'),
+      limit: z.number().int().min(2).max(250).default(120),
+      includeCoordinates: z.boolean().default(false),
+    }),
+    annotations: readOnly,
+  }, async ({ id, segmentIndex, limit, includeCoordinates }, context) => {
+    const slopes = await getClient();
+    const recording = await slopes.getActivity(id, context.signal);
+    const segment = segmentIndex === undefined ? undefined : recording.actions?.[segmentIndex];
+    if (segmentIndex !== undefined && !segment) throw new Error('Slopes activity has no segment at that index.');
+    const log = await slopes.getReplayLog(recording, context.signal);
+    if (log === null) throw new Error('Slopes has no synced Replay track for this activity.');
+    const samples = parseReplayLog(log);
+    const selected = segment ? segmentSamples(samples, segment) : samples;
+    return result({
+      id,
+      segmentIndex: segmentIndex ?? null,
+      totalSamples: selected.length,
+      samples: downsample(selected, limit).map((sample) => ({
+        timestamp: new Date(sample.time).toISOString(),
+        altitudeMeters: sample.altitude,
+        speedMetersPerSecond: sample.speed,
+        ...(includeCoordinates ? { latitude: sample.latitude, longitude: sample.longitude } : {}),
       })),
     });
   });

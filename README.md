@@ -31,13 +31,16 @@ Add a local stdio server to your MCP client. This is the JSON format many client
 | Tool | Use |
 | --- | --- |
 | `slopes_list_activities` | Browse your Logbook by date or resort. |
-| `slopes_get_activity` | Read a ski day's stats, notes, and run and lift segments. |
+| `slopes_get_activity` | Read a ski day's stats, notes, and run and lift segments. Segment details include names where available, altitude range, and minimum, average, and top speeds. |
+| `slopes_get_activity_profile` | Read timestamped Replay altitude and speed samples for a full recording or a single `segmentIndex`. Coordinates are optional. |
 | `slopes_summarize_activities` | Total ski days, runs, distance, and vertical across a date range. |
 
 Dates use the recording's time zone offset when available and UTC otherwise. Distances and elevations are in meters, speeds in meters per second, and durations in seconds. The first list or summary downloads each synced recording's details. Later calls fetch changes and reuse recording details in memory.
+
+Segment names with `nameSource: slopes_track_id` come from the ID in the recording. Names with `nameSource: gps_trail_match` are estimates based on the synced Replay GPS track and the resort's mapped trails. A segment can cover several trails, and close or unmapped trails can leave its name empty. Replay profiles sample evenly across the requested segment or recording and include the total number of source samples.
 
 This integration follows the Android 2026.18 client endpoints. Slopes can change these endpoints. The login command supports Slopes email and password accounts. Recordings must be synced to the same account with Slopes Cloud Backup. [Slopes account documentation](https://slopes.helpscoutdocs.com/article/224-how-do-i-create-a-slopes-account-android)
 
 ## Tests
 
-Run `npm test` to exercise sign-in handling, Logbook sync, and the three MCP tools with simulated Slopes responses.
+Run `npm test` to exercise sign-in handling, Logbook sync, trail matching, and the MCP tools with simulated Slopes responses.

@@ -61,6 +61,12 @@ test('MCP tools read and summarize a synced recording after sign-in', async () =
   const client = new Client({ name: 'slopes-test', version: '0.1.0' });
   const mockSlopes = `
     globalThis.fetch = async (url, options) => {
+      if (url.hostname === 'd3rwlnxnm4ktsg.cloudfront.net') {
+        if (options.headers?.Authorization) throw new Error('Session leaked to asset host');
+        return new Response(Array.from({ length: 6 }, (_, index) =>
+          [1767315600 + index, 45 - index * 0.0002, -120, 2000 - index * 5, 180, 10 + index, -1, 3].join(',')
+        ).join('\\n'));
+      }
       if (options.headers.Authorization !== 'Bearer fixture') return new Response(null, { status: 401 });
       if (url.pathname.endsWith('/account/sync')) {
         if (url.searchParams.has('token')) return new Response(null, { status: 304 });
@@ -71,12 +77,26 @@ test('MCP tools read and summarize a synced recording after sign-in', async () =
           id: 'ski-day',
           start: '2026-01-02T01:00:00Z',
           timezone_offset: -8,
+          resort_ids: ['example-mountain'],
           resort_names: ['Example Mountain'],
           distance: 4000,
           vertical: 1100,
           notes: 'Fresh snow',
-          actions: [{ type: 'Lift' }, { type: 'Run', duration: 170 }],
+          asset_cleanlog_url: 'https://d3rwlnxnm4ktsg.cloudfront.net/fixture',
+          actions: [{ type: 'Lift', track_ids: 'chair-1' }, {
+            type: 'Run', duration: 170, start: '2026-01-02T01:00:00Z', end: '2026-01-02T01:00:05Z',
+            min_altitude: 1975, max_altitude: 2000, min_speed: 10, average_speed: 12.5, top_speed: 15,
+          }],
         });
+      }
+      if (url.pathname.endsWith('/resorts/example-mountain')) {
+        return Response.json({ mapdata_generation: 'v1', lifts: [{ id: 'chair-1', name: 'Summit Chair' }] });
+      }
+      if (url.pathname.endsWith('/resorts/example-mountain/mapping/v1')) {
+        return Response.json({ runs: [{
+          properties: { slopes_id: 'run-1', name: 'Example Ridge', 'piste:difficulty': 'intermediate' },
+          geometries: [{ type: 'LineString', coordinates: [[-120, 45], [-120, 44.9989]] }],
+        }] });
       }
       return new Response(null, { status: 404 });
     };
@@ -89,7 +109,7 @@ test('MCP tools read and summarize a synced recording after sign-in', async () =
     }));
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(({ name }) => name).sort(), [
-      'slopes_get_activity', 'slopes_list_activities', 'slopes_summarize_activities',
+      'slopes_get_activity', 'slopes_get_activity_profile', 'slopes_list_activities', 'slopes_summarize_activities',
     ]);
     assert.ok(tools.every(({ annotations }) => annotations.readOnlyHint));
     const result = await client.callTool({ name: 'slopes_list_activities', arguments: {} });
@@ -104,10 +124,25 @@ test('MCP tools read and summarize a synced recording after sign-in', async () =
     assert.equal(list.structuredContent.activities[0].date, '2026-01-01');
 
     const detail = await client.callTool({
-      name: 'slopes_get_activity', arguments: { id: 'ski-day', segmentOffset: 1 },
+      name: 'slopes_get_activity', arguments: { id: 'ski-day' },
     });
     assert.equal(detail.structuredContent.notes, 'Fresh snow');
-    assert.equal(detail.structuredContent.segments[0].durationSeconds, 170);
+    const [lift, run] = detail.structuredContent.segments;
+    assert.equal(lift.name, 'Summit Chair');
+    assert.equal(lift.nameSource, 'slopes_track_id');
+    assert.equal(run.name, 'Example Ridge');
+    assert.equal(run.nameSource, 'gps_trail_match');
+    assert.equal(run.durationSeconds, 170);
+    assert.equal(run.minimumAltitudeMeters, 1975);
+    assert.equal(run.averageSpeedMetersPerSecond, 12.5);
+
+    const profile = await client.callTool({
+      name: 'slopes_get_activity_profile', arguments: { id: 'ski-day', segmentIndex: 1, limit: 2 },
+    });
+    assert.equal(profile.structuredContent.totalSamples, 6);
+    assert.deepEqual(profile.structuredContent.samples.map(({ altitudeMeters, speedMetersPerSecond }) =>
+      [altitudeMeters, speedMetersPerSecond]), [[2000, 10], [1975, 15]]);
+    assert.equal('latitude' in profile.structuredContent.samples[0], false);
 
     const summary = await client.callTool({ name: 'slopes_summarize_activities', arguments: {} });
     assert.equal(summary.structuredContent.skiDays, 1);

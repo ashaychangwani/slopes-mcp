@@ -10,6 +10,7 @@ const instant = z.union([z.number(), z.string().min(1)]).transform((value, conte
   return z.NEVER;
 });
 const optionalNumber = z.number().nullish();
+const idList = z.array(activityId).nullish();
 const action = z.object({
   type: z.string(),
   number_of_type: z.number().int().nullish(),
@@ -18,7 +19,17 @@ const action = z.object({
   duration: optionalNumber,
   distance: optionalNumber,
   vertical: optionalNumber,
+  ascent: optionalNumber,
+  descent: optionalNumber,
+  min_altitude: optionalNumber,
+  max_altitude: optionalNumber,
+  min_speed: optionalNumber,
+  average_speed: optionalNumber,
   top_speed: optionalNumber,
+  top_speed_location: z.object({ altitude: optionalNumber }).nullish(),
+  calories: optionalNumber,
+  time_of_day: z.string().nullish(),
+  track_ids: z.union([z.string(), idList]).nullish(),
 });
 const activity = z.object({
   id: activityId,
@@ -27,6 +38,7 @@ const activity = z.object({
   record_start: instant.nullish(),
   record_end: instant.nullish(),
   timezone_offset: z.number().min(-18).max(18).nullish(),
+  resort_ids: idList,
   resort_names: z.array(z.string()).nullish(),
   equipment_type: z.string().nullish(),
   sport_type: z.string().nullish(),
@@ -35,10 +47,27 @@ const activity = z.object({
   vertical: optionalNumber,
   top_speed: optionalNumber,
   peak_altitude: optionalNumber,
+  altitude_offset: optionalNumber,
   ascent: optionalNumber,
   descent: optionalNumber,
   notes: z.string().nullish(),
+  conditions: z.array(z.string()).nullish(),
+  asset_cleanlog_url: z.string().nullish(),
   actions: z.array(action).nullish(),
+});
+const resort = z.object({
+  mapdata_generation: activityId.nullish(),
+  lifts: z.array(z.object({ id: z.string(), name: z.string().nullish() })).nullish(),
+});
+const resortMap = z.object({
+  runs: z.array(z.object({
+    properties: z.object({
+      slopes_id: z.string().nullish(),
+      name: z.string().nullish(),
+      'piste:difficulty': z.string().nullish(),
+    }),
+    geometries: z.array(z.object({ type: z.string(), coordinates: z.unknown() })),
+  })).nullish(),
 });
 const resource = z.object({ id: activityId, version: z.string() });
 const syncResponse = z.object({
@@ -113,6 +142,7 @@ export class SlopesClient {
   #syncToken;
   #activities = new Map();
   #syncInProgress;
+  #resorts = new Map();
 
   constructor(authorization, fetcher = fetch) {
     this.#authorization = authorization;
@@ -128,6 +158,64 @@ export class SlopesClient {
     const recording = await readJson(response, activity, 'activity');
     if (recording.id !== safeId) throw new Error('Slopes returned a different activity ID.');
     return recording;
+  }
+
+  async getResortMap(id) {
+    const safeId = activityId.parse(id);
+    if (!this.#resorts.has(safeId)) {
+      const pending = this.#loadResortMap(safeId).catch((error) => {
+        this.#resorts.delete(safeId);
+        throw error;
+      });
+      this.#resorts.set(safeId, pending);
+    }
+    return this.#resorts.get(safeId);
+  }
+
+  async #loadResortMap(id) {
+    const options = { authorization: this.#authorization };
+    const detail = await request(this.#fetcher, `resorts/${id}`, options);
+    const { lifts, mapdata_generation: generation } = await readJson(detail, resort, 'resort');
+    if (!generation) return { lifts: lifts ?? [], runs: [], trailMapAvailable: false };
+
+    try {
+      const response = await request(this.#fetcher, `resorts/${id}/mapping/${generation}`, options);
+      const { runs } = await readJson(response, resortMap, 'resort trail map');
+      return { lifts: lifts ?? [], runs: runs ?? [], trailMapAvailable: true };
+    } catch (error) {
+      if (!(error instanceof SlopesHttpError) || ![403, 404].includes(error.status)) throw error;
+      return { lifts: lifts ?? [], runs: [], trailMapAvailable: false };
+    }
+  }
+
+  async getReplayLog(recording, signal) {
+    if (!recording.asset_cleanlog_url) return null;
+    const url = new URL(recording.asset_cleanlog_url);
+    if (url.origin !== 'https://d3rwlnxnm4ktsg.cloudfront.net' || url.username || url.password) {
+      throw new Error('Slopes returned an unrecognized Replay data host.');
+    }
+
+    const timeout = AbortSignal.timeout(20_000);
+    let response;
+    try {
+      // The asset URL authorizes this request. Keep the Slopes session on the account API.
+      response = await this.#fetcher(url, { redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
+    } catch {
+      throw new Error('Could not download the Slopes Replay data.');
+    }
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new Error(`Slopes Replay data returned HTTP ${response.status}.`);
+    }
+
+    const chunks = [];
+    let length = 0;
+    for await (const chunk of response.body) {
+      length += chunk.length;
+      if (length > 20 * 1024 * 1024) throw new Error('The Slopes Replay log exceeds 20 MB.');
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, length).toString('utf8');
   }
 
   getLogbook() {
